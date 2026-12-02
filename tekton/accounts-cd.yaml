@@ -1,0 +1,69 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: deploy-accounts
+spec:
+  volumes:
+    - name: manifest
+      configMap:
+        name: accounts-manifest
+  stepTemplate:
+    image: registry.k8s.io/kubectl:v1.36.1
+    command: ["/bin/kubectl"]
+  steps:
+    - name: apply-manifest
+      args: ["apply", "-f", "/manifests/accounts.yaml"]
+      volumeMounts:
+        - name: manifest
+          mountPath: /manifests
+          readOnly: true
+    - name: wait-for-rollout
+      args: ["rollout", "status", "deployment/accounts", "--timeout=120s"]
+    - name: show-resources
+      args: ["get", "deployment/accounts", "service/accounts", "-o", "wide"]
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: verify-accounts
+spec:
+  steps:
+    - name: check-health
+      image: curlimages/curl:8.17.0
+      command: ["curl"]
+      args:
+        - "--fail"
+        - "--silent"
+        - "--show-error"
+        - "--retry"
+        - "8"
+        - "--retry-all-errors"
+        - "--retry-delay"
+        - "2"
+        - "--max-time"
+        - "5"
+        - "http://accounts.default.svc.cluster.local:8080/health"
+---
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: accounts-cd
+spec:
+  tasks:
+    - name: deploy
+      taskRef:
+        name: deploy-accounts
+    - name: verify
+      runAfter: [deploy]
+      taskRef:
+        name: verify-accounts
+---
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: accounts-cd-run
+spec:
+  taskRunTemplate:
+    serviceAccountName: accounts-deployer
+  pipelineRef:
+    name: accounts-cd

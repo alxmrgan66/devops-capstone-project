@@ -1,0 +1,75 @@
+name: Accounts Tekton CD
+on:
+  push:
+    branches: [main]
+    paths:
+      - tekton/accounts-cd.yaml
+      - .github/workflows/accounts-tekton.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tekton:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: helm/kind-action@v1.15.2
+        with:
+          cluster_name: accounts-lab
+
+      - name: Build and load Accounts image
+        run: |
+          docker build --platform linux/amd64 -t accounts:1.0 .
+          docker image save --platform linux/amd64 -o /tmp/accounts.tar accounts:1.0
+          kind load image-archive /tmp/accounts.tar --name accounts-lab
+
+      - name: Install Tekton Pipelines
+        run: |
+          curl -fLsS --retry 3 \
+            https://infra.tekton.dev/tekton-releases/pipeline/previous/v1.9.8/release.yaml \
+            -o /tmp/tekton-release.yaml
+          kubectl apply -f /tmp/tekton-release.yaml
+          kubectl -n tekton-pipelines rollout status deploy/tekton-pipelines-controller --timeout=240s
+          kubectl -n tekton-pipelines rollout status deploy/tekton-pipelines-webhook --timeout=240s
+
+      - name: Run Tekton and capture every step
+        run: |
+          kubectl create serviceaccount accounts-deployer
+          kubectl create role accounts-deployer \
+            --verb=get,list,watch,create,patch \
+            --resource=deployments.apps,services
+          kubectl create rolebinding accounts-deployer \
+            --role=accounts-deployer --serviceaccount=default:accounts-deployer
+
+          kubectl create deployment accounts --image=accounts:1.0 --port=8080 \
+            --dry-run=client -o yaml |
+            kubectl set env --local -f - -o yaml \
+              DATABASE_URI=sqlite:////tmp/accounts.db \
+              CAPSTONE_FORCE_HTTPS=false > /tmp/accounts.yaml
+          printf '\n---\n' >> /tmp/accounts.yaml
+          kubectl create service clusterip accounts --tcp=8080:8080 \
+            --dry-run=client -o yaml >> /tmp/accounts.yaml
+          kubectl create configmap accounts-manifest --from-file=/tmp/accounts.yaml
+
+          mkdir -p evidencias
+          kubectl apply -f tekton/accounts-cd.yaml
+          result=0
+          kubectl wait --for=condition=Succeeded=True \
+            pipelinerun/accounts-cd-run --timeout=360s || result=$?
+
+          {
+            kubectl get pipelinerun accounts-cd-run
+            kubectl get taskruns -l tekton.dev/pipelineRun=accounts-cd-run
+            kubectl logs -l tekton.dev/pipelineRun=accounts-cd-run \
+              --all-containers=true --prefix=true --tail=-1
+          } 2>&1 | tee evidencias/pipelinerun.txt
+          exit "$result"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: accounts-tekton-evidencia
+          path: evidencias/pipelinerun.txt
