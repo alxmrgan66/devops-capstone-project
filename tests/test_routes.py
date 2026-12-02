@@ -30,6 +30,7 @@ class TestAccountService(TestCase):
     def setUpClass(cls):
         """Run once before all tests"""
         app.config["TESTING"] = True
+        app.config["PREFERRED_URL_SCHEME"] = "https"
         app.config["DEBUG"] = False
         app.config["SQLALCHEMY_DATABASE_URI"] = DATABASE_URI
         app.logger.setLevel(logging.CRITICAL)
@@ -124,3 +125,30 @@ class TestAccountService(TestCase):
         self.assertEqual(response.status_code, status.HTTP_415_UNSUPPORTED_MEDIA_TYPE)
 
     # ADD YOUR TEST CASES HERE ...
+
+
+    def test_security_headers(self):
+        """It should send security headers over HTTPS."""
+        response = self.client.get("/health")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertIn("default-src", response.headers["Content-Security-Policy"])
+        self.assertIn("Strict-Transport-Security", response.headers)
+
+    def test_accounts_cors_preflight(self):
+        """It should allow a preflight from the configured application origin."""
+        origin = os.getenv("CAPSTONE_CORS_ORIGIN", "http://localhost:8080")
+        response = self.client.options("/accounts", headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "Content-Type",
+        })
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.headers["Access-Control-Allow-Origin"], origin)
+        self.assertIn("POST", response.headers["Access-Control-Allow-Methods"])
+
+    def test_accounts_cors_ignores_unlisted_origin(self):
+        """It should omit the CORS allow header for an unlisted origin."""
+        response = self.client.get("/accounts", headers={"Origin": "https://unlisted.example"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn("Access-Control-Allow-Origin", response.headers)
