@@ -1,0 +1,56 @@
+name: Accounts Docker and Kubernetes
+on:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .github/workflows/accounts-kube.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build the Accounts image
+        run: |
+          mkdir -p evidencias
+          docker build --platform linux/amd64 -t accounts:1.0 .
+          docker image ls accounts:1.0 \
+            --format 'table {{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.CreatedAt}}\t{{.Size}}' \
+            | tee evidencias/kube-images
+          docker image save --platform linux/amd64 -o /tmp/accounts.tar accounts:1.0
+
+      - uses: helm/kind-action@v1.15.2
+        with:
+          cluster_name: accounts-lab
+
+      - name: Deploy and verify Accounts
+        run: |
+          kind load image-archive /tmp/accounts.tar --name accounts-lab
+          kubectl create deployment accounts --image=accounts:1.0 --port=8080 \
+            --dry-run=client -o yaml |
+            kubectl set env --local -f - -o yaml \
+              DATABASE_URI=sqlite:////tmp/accounts.db CAPSTONE_FORCE_HTTPS=false |
+            kubectl apply -f -
+          kubectl expose deployment accounts --port=8080 --target-port=8080
+          kubectl rollout status deployment/accounts --timeout=120s
+          kubectl get deployments,pods,replicasets,services -o wide \
+            | tee evidencias/kube-deploy-accounts
+
+          kubectl port-forward service/accounts 8080:8080 >/tmp/accounts-forward.log 2>&1 &
+          forward_pid=$!
+          trap 'kill "$forward_pid" 2>/dev/null || true' EXIT
+          curl --fail --silent --show-error --retry 12 --retry-connrefused \
+            --retry-delay 2 --max-time 5 http://127.0.0.1:8080/ |
+            tee evidencias/kube-app-output
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: accounts-kube-evidencias
+          path: evidencias/
+          if-no-files-found: error
